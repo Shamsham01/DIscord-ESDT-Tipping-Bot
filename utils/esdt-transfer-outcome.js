@@ -116,10 +116,14 @@ function extractEsdtTransferApiFields(parsedResponse) {
     skippedWhitelist: body.skippedWhitelist === true,
     retryable: body.retryable === true || data.retryable === true,
     complete: body.complete === true,
+    explicitlyIncomplete: body.complete === false,
     successFlag: body.success === true,
     assets: transfer.assets || null,
     nonce: result.nonce != null ? result.nonce : (data.nonce != null ? data.nonce : null),
-    topStatus: body.status
+    topStatus: body.status,
+    hasAdditionalBroadcastEvidence: [body, data, result, nestedError].some(part =>
+      Boolean(firstString(part.hash, part.finalTxHash, part.usageFeeHash, part.blockingOperationId))
+        || [part.transactionHashes, part.transactions].some(items => Array.isArray(items) && items.length > 0))
   };
 }
 
@@ -383,7 +387,17 @@ function classifyEsdtTransferResponse({
     });
   }
 
-  const rejectedBeforeBroadcast = codeUpper === 'TX_REJECTED'
+  // Current and legacy Transfers versions use this exact 422 code only
+  // when the balance check ran before any fee or recipient transaction.
+  // Never infer non-payment from a generic 4xx, missing hash or timeout.
+  const insufficientBeforeBroadcast = status === 422
+    && codeUpper === 'INSUFFICIENT_TOKEN_BALANCE'
+    && lower(fields.topStatus) === 'error'
+    && fields.explicitlyIncomplete
+    && !fields.successFlag
+    && !fields.hasAdditionalBroadcastEvidence
+    && !fields.resultStatus;
+  const rejectedBeforeBroadcast = (codeUpper === 'TX_REJECTED' || insufficientBeforeBroadcast)
     && fields.complete !== true
     && fields.retryable !== true
     && !hashes.ownedTxHash
@@ -397,7 +411,7 @@ function classifyEsdtTransferResponse({
     return baseResult({
       outcome: 'failed',
       authoritativeNonPayment: true,
-      errorCode: 'TX_REJECTED',
+      errorCode: codeUpper,
       errorMessage: message || 'MakeX rejected the withdrawal before broadcast.',
       httpStatus: status,
       fields,
