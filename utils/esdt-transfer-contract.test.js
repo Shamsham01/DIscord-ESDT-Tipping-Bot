@@ -122,3 +122,23 @@ test('complete false is never a confirmed withdrawal', () => {
   assert.notEqual(classified.outcome, 'confirmed');
   assert.equal(classified.authoritativeNonPayment, false);
 });
+
+test('an exact hash-free Transfers balance rejection is final, never a pending withdrawal', () => {
+  const body = {
+    code: 'INSUFFICIENT_TOKEN_BALANCE', status: 'error', complete: false, success: false,
+    retryable: false, usageFeeHash: null, transactionHashes: [],
+  };
+  for (const extra of [{}, { transferNotSubmitted: true }]) {
+    const classified = classify({ httpStatus: 422, body: { ...body, ...extra } });
+    assert.equal(classified.outcome, 'failed');
+    assert.equal(classified.authoritativeNonPayment, true);
+  }
+  for (const extra of [
+    { transactionHashes: [HASH] }, { usageFeeHash: HASH }, { result: { txHash: HASH } },
+    { data: { txHash: HASH } }, { blockingTxHash: HASH }, { success: true },
+    { retryable: true }, { status: 'pending' }, { result: { status: 'success' } },
+  ]) {
+    assert.equal(classify({ httpStatus: 422, body: { ...body, ...extra } }).authoritativeNonPayment, false);
+  }
+  assert.equal(classify({ httpStatus: 503, body }).authoritativeNonPayment, false);
+});

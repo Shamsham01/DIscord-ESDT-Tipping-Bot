@@ -1354,3 +1354,27 @@ test('a fungible ESDT disbursement does not use NFT settlement', async () => {
   assert.equal(repo.nftAmount('g', 'u', 'EMP-897b49', 4188), 1);
   assert.equal(repo.nftLedger.length, 0);
 });
+
+test('a verified NFT balance rejection ends the attempt without debiting or locking inventory', async () => {
+  const repo = nftRepo();
+  const result = await executeEsdtDisbursement({
+    repo,
+    input: verifiedInput(),
+    send: async (record) => classifyVerifiedNftAttempt(record, {
+      httpStatus: 422,
+      rawResponse: {
+        status: 'error', complete: false, success: false, retryable: false,
+        code: 'INSUFFICIENT_TOKEN_BALANCE', transactionHashes: [],
+      },
+    }),
+  });
+  assert.equal(result.kind, 'failed');
+  assert.equal(repo.nftAmount('g', 'u', 'EMP-897b49', 4188), 1);
+  assert.equal(repo.nftLedger.length, 0);
+  const next = await executeEsdtDisbursement({
+    repo,
+    input: verifiedInput('1568347763505373239'),
+    send: async (record) => classifyVerifiedNftAttempt(record, nftContract(record)),
+  });
+  assert.equal(next.kind, 'confirmed');
+});
