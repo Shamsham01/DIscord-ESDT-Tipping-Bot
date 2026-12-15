@@ -197,6 +197,8 @@ const {
 } = require('./utils/wallet-egld-guard');
 const { syncCommunityFundLedger, buildLedgerSyncMismatchFields } = require('./utils/community-fund-ledger-sync');
 const footballScore = require('./utils/football-score');
+const { isFixturePickerComponent, pickFootballFixtures } = require('./utils/football-fixture-picker');
+const publishingFixtureGuilds = new Set();
 const {
   generateAndStoreCommunityFundQR,
   deleteCommunityFundQRAssets,
@@ -6964,19 +6966,30 @@ client.on('interactionCreate', async (interaction) => {
       // Fetch upcoming fixtures for the competition (today + next 7 days)
       await interaction.editReply({ content: `🔍 Fetching upcoming fixtures for ${competition} (next 7 days)...`, flags: [MessageFlags.Ephemeral] });
 
+      let publishing = false;
       try {
         console.log(`[FOOTBALL] Fetching fixtures for competition: ${competition}`);
         const fixtures = await fdGetUpcomingFixtures(competition);
-        console.log(`[FOOTBALL] Received fixtures response:`, fixtures);
 
         if (!fixtures.matches || fixtures.matches.length === 0) {
           await interaction.editReply({ content: `No upcoming fixtures found for competition ${competition} in the next 7 days. This competition may not have matches scheduled or may be inactive.`, flags: [MessageFlags.Ephemeral] });
           return;
         }
 
-        await interaction.editReply({ content: `Found ${fixtures.matches.length} upcoming fixtures for ${competition}. Creating games...`, flags: [MessageFlags.Ephemeral] });
-
-        fixtures.matches.sort((a, b) => new Date(a.utcDate).getTime() - new Date(b.utcDate).getTime());
+        const selectedFixtures = await pickFootballFixtures(interaction, fixtures.matches, {
+          competition: fixtures.competition?.name || competition, channel, amount, tokenTicker
+        });
+        if (selectedFixtures.length === 0) return;
+        if (publishingFixtureGuilds.has(guildId)) {
+          await interaction.editReply('Another admin is posting fixtures. Run /create-fixtures again once they finish.');
+          return;
+        }
+        if (!channel.permissionsFor(interaction.guild.members.me)?.has(PermissionsBitField.Flags.CreatePublicThreads)) {
+          await interaction.editReply('I no longer have permission to create threads in that channel. Nothing was posted.');
+          return;
+        }
+        publishingFixtureGuilds.add(guildId);
+        publishing = true;
 
         // Store last competition used
         await dbServerData.updateGuildSettings(guildId, {
@@ -6999,9 +7012,8 @@ client.on('interactionCreate', async (interaction) => {
         let createdMatches = 0;
         let skippedMatches = 0;
         let newMatches = 0;
-        const matchEmbeds = [];
 
-        for (const fixture of fixtures.matches) {
+        for (const fixture of selectedFixtures) {
           const matchId = fixture.id.toString();
           const kickoffTime = new Date(fixture.utcDate);
           
@@ -7139,7 +7151,7 @@ client.on('interactionCreate', async (interaction) => {
             console.log(`[FOOTBALL] Created thread ${thread.id} for match ${matchId}`);
             
             // Add 1 second delay between thread creations to avoid Discord API rate limits
-            if (createdMatches < fixtures.matches.length - skippedMatches - 1) {
+            if (createdMatches < selectedFixtures.length - skippedMatches - 1) {
               console.log(`[FOOTBALL] Waiting 1 second before creating next thread...`);
               await new Promise(resolve => setTimeout(resolve, 1000));
             }
@@ -7164,7 +7176,9 @@ client.on('interactionCreate', async (interaction) => {
           resultMessage += `\n**New matches:** ${newMatches} | **Already existed:** ${skippedMatches}`;
         }
         
-        resultMessage += `\n\nAll matches have been posted with betting enabled. Users can click the "Bet" button to place their bets!`;
+        resultMessage += createdMatches > 0
+          ? '\n\nOnly your selected fixtures were posted.'
+          : '\n\nNo new fixtures were posted.';
 
         await interaction.editReply({ 
           content: resultMessage, 
@@ -7178,6 +7192,8 @@ client.on('interactionCreate', async (interaction) => {
           content: `❌ **Error creating football fixtures:**\n\n${error.message}\n\nPlease check:\n• Competition code is correct\n• Football API token is valid\n• Bot has proper permissions`, 
           flags: [MessageFlags.Ephemeral] 
         });
+      } finally {
+        if (publishing) publishingFixtureGuilds.delete(guildId);
       }
     } catch (error) {
       console.error('[FOOTBALL] Error in create-fixtures command:', error.message);
@@ -17865,7 +17881,7 @@ client.on('interactionCreate', async (interaction) => {
 
 // Button interaction handler for football betting and wallet registration
 client.on('interactionCreate', async (interaction) => {
-  if (!interaction.isButton()) return;
+  if (!interaction.isButton() || isFixturePickerComponent(interaction.customId)) return;
 
   const { customId } = interaction;
   const guildId = interaction.guildId;
@@ -21443,7 +21459,7 @@ client.on('interactionCreate', async (interaction) => {
 
 // Select menu interaction handler for staking pools
 client.on('interactionCreate', async (interaction) => {
-  if (!interaction.isStringSelectMenu()) return;
+  if (!interaction.isStringSelectMenu() || isFixturePickerComponent(interaction.customId)) return;
 
   if (await nftRoleVerificationHandlers.handleNftRoleRuleSelectMenu(interaction)) {
     return;

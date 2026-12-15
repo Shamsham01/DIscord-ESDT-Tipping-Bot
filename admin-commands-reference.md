@@ -182,7 +182,7 @@ Create a new lottery game.
 ```
 
 ### `/create-fixtures`
-Create football matches for betting from the next 7 days of scheduled and confirmed fixtures.
+Choose which upcoming football matches to post for betting.
 
 **Usage**: `/create-fixtures competition token amount [channel]`
 
@@ -192,7 +192,7 @@ Create football matches for betting from the next 7 days of scheduled and confir
 - `amount`: Bet amount per match
 - `channel` (Optional): Channel to post matches
 
-**Note**: Fetches upcoming matches for today through the next 7 days with status `SCHEDULED` or `TIMED` (confirmed kickoff) from football-data.org.
+**How it works**: The bot shows a private dropdown of upcoming matches from football-data.org, with kickoff times in UTC. Select the games you want (use **Previous** and **Next** if needed), then click **Post selected**. Only selected games are saved and posted. **Cancel** or leaving the picker to expire posts nothing.
 
 **Example**:
 ```
