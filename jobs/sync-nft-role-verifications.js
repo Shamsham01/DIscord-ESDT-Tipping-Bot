@@ -1,4 +1,5 @@
 const { EmbedBuilder, PermissionsBitField } = require('discord.js');
+const { ALLOWED_MENTIONS, buildRoleChangeEmbed, formatMemberChange, roleLabel } = require('../utils/nft-role-notification');
 const fetch = require('node-fetch');
 const dbServerData = require('../db/server-data');
 const dbNftRoleRules = require('../db/nft-role-verification');
@@ -319,19 +320,17 @@ function chunkLines(lines, maxPerChunk = 12) {
   return chunks.length ? chunks : [[]];
 }
 
-async function sendChunksToChannel(channel, title, lines, maxPerChunk = 12) {
+async function sendChunksToChannel(channel, role, rule, granted, lines, maxPerChunk) {
   if (!channel || lines.length === 0) {
     return;
   }
   const chunks = chunkLines(lines, maxPerChunk);
   for (let i = 0; i < chunks.length; i++) {
-    const embed = new EmbedBuilder()
-      .setTitle(title + (chunks.length > 1 ? ` (${i + 1}/${chunks.length})` : ''))
-      .setDescription(chunks[i].join('\n') || '—')
-      .setColor(0x5865f2)
-      .setTimestamp();
+    const embed = buildRoleChangeEmbed({
+      role, rule, granted, members: chunks[i], page: i + 1, pageCount: chunks.length
+    });
     try {
-      await channel.send({ embeds: [embed] });
+      await channel.send({ embeds: [embed], allowedMentions: ALLOWED_MENTIONS });
     } catch (e) {
       console.error(`[NFT-ROLE-SYNC] Failed to send notification:`, e.message);
     }
@@ -572,48 +571,26 @@ function pruneSchedule(activeKeys) {
   }
 }
 
-async function sendRuleCycleSummary(notifyChannel, rule, cycle, tickers) {
+async function sendRuleCycleSummary(notifyChannel, rule, cycle, role) {
   if (!notifyChannel || !notifyChannel.isTextBased() || !cycle || cycle.summarySent) {
     return;
   }
-  const modeHuman = String(rule.eligibilityMode || 'wallet_or_va').replace(/_/g, ' ');
   const elapsedMin = Math.max(1, Math.round((Date.now() - cycle.startedAt) / 60000));
+  const checked = cycle.candidateCount
+    ? `${cycle.membersChecked} / ${cycle.candidateCount}`
+    : String(cycle.membersChecked);
   const summaryEmbed = new EmbedBuilder()
-    .setTitle('NFT role verification — 24h cycle complete')
-    .setDescription(
-      cycle.granted || cycle.revoked
-        ? '_Per-member details are in the grant/removal embeds posted during this cycle._'
-        : '_No role changes were needed._'
-    )
-    .addFields(
-      { name: 'Role', value: `<@&${rule.discordRoleId}>`, inline: true },
-      { name: 'Rule ID', value: `\`${rule.id}\``, inline: true },
-      {
-        name: 'Members checked',
-        value: cycle.candidateCount
-          ? `${cycle.membersChecked} / ${cycle.candidateCount}`
-          : String(cycle.membersChecked),
-        inline: true
-      },
-      { name: 'Granted', value: String(cycle.granted), inline: true },
-      { name: 'Removed', value: String(cycle.revoked), inline: true },
-      { name: 'Errors', value: String(cycle.errors), inline: true },
-      { name: 'Spread', value: `${elapsedMin} min over this cycle`, inline: true },
-      {
-        name: 'Collections',
-        value: (tickers.join(', ') || '—').slice(0, 1024),
-        inline: false
-      },
-      {
-        name: 'Eligibility',
-        value: `${modeHuman} · match **${rule.matchMode}**, min **${rule.minCountPerCollection}**`,
-        inline: false
-      }
-    )
+    .setTitle(`NFT role check complete: ${roleLabel(role)}`)
+    .setDescription([
+      ...(role?.name ? [] : [`Role: <@&${rule.discordRoleId}>`]),
+      `**${checked}** checked · **${cycle.granted}** granted · **${cycle.revoked}** removed`,
+      cycle.errors > 0 ? `**${cycle.errors}** errors` : 'No errors',
+      `Cycle duration: ${elapsedMin} min`
+    ].join('\n'))
     .setColor(cycle.errors > 0 ? 0xe74c3c : cycle.granted || cycle.revoked ? 0x5865f2 : 0x57f287)
     .setTimestamp();
   try {
-    await notifyChannel.send({ embeds: [summaryEmbed] });
+    await notifyChannel.send({ embeds: [summaryEmbed], allowedMentions: ALLOWED_MENTIONS });
     cycle.summarySent = true;
     cycle.completedAt = Date.now();
     console.log(
@@ -810,7 +787,7 @@ async function syncUsersInGuild(args) {
 
         if (eligible && !hasRole) {
           await member.roles.add(role, `NFT role verification (${eligibilityMode})`);
-          const grantBlock = formatNftRuleMemberDiag({
+          const grantDetails = {
             granted: true,
             userId,
             guildSnowflakeId: guildId,
@@ -827,10 +804,10 @@ async function syncUsersInGuild(args) {
             collectionTickers: tickers,
             matchMode: rule.matchMode,
             minCountPerCollection: rule.minCountPerCollection
-          });
-          grantedLines.push(grantBlock);
+          };
+          grantedLines.push(formatMemberChange(grantDetails));
           if (summary.grantDiagBlocks.length < MAX_RUN_NOW_SAMPLES) {
-            summary.grantDiagBlocks.push(grantBlock);
+            summary.grantDiagBlocks.push(formatNftRuleMemberDiag(grantDetails));
           }
           summary.granted += 1;
         } else if (!eligible && hasRole) {
@@ -845,7 +822,7 @@ async function syncUsersInGuild(args) {
             );
           }
           await member.roles.remove(role, `NFT role verification (${eligibilityMode})`);
-          const revokeBlock = formatNftRuleMemberDiag({
+          const revokeDetails = {
             granted: false,
             userId,
             guildSnowflakeId: guildId,
@@ -862,10 +839,10 @@ async function syncUsersInGuild(args) {
             collectionTickers: tickers,
             matchMode: rule.matchMode,
             minCountPerCollection: rule.minCountPerCollection
-          });
-          revokedLines.push(revokeBlock);
+          };
+          revokedLines.push(formatMemberChange(revokeDetails));
           if (summary.revokeDiagBlocks.length < MAX_RUN_NOW_SAMPLES) {
-            summary.revokeDiagBlocks.push(revokeBlock);
+            summary.revokeDiagBlocks.push(formatNftRuleMemberDiag(revokeDetails));
           }
           summary.revoked += 1;
         }
@@ -891,27 +868,12 @@ async function syncUsersInGuild(args) {
 
     const notifyChannel = await guild.channels.fetch(rule.notificationChannelId).catch(() => null);
     if (notifyChannel && notifyChannel.isTextBased()) {
-      const shortId = String(rule.id).slice(0, 8);
-      if (grantedLines.length) {
-        await sendChunksToChannel(
-          notifyChannel,
-          `NFT role sync — granted (${shortId}…)`,
-          grantedLines,
-          EMBED_CHUNKSIZE
-        );
-      }
-      if (revokedLines.length) {
-        await sendChunksToChannel(
-          notifyChannel,
-          `NFT role sync — removed (${shortId}…)`,
-          revokedLines,
-          EMBED_CHUNKSIZE
-        );
-      }
+      await sendChunksToChannel(notifyChannel, role, rule, true, grantedLines, EMBED_CHUNKSIZE);
+      await sendChunksToChannel(notifyChannel, role, rule, false, revokedLines, EMBED_CHUNKSIZE);
       if (scheduled) {
         const cycle = scheduledCycleByRule.get(rule.id);
         if (cycle && !cycle.summarySent && cycle.pending.size === 0) {
-          await sendRuleCycleSummary(notifyChannel, rule, cycle, tickers);
+          await sendRuleCycleSummary(notifyChannel, rule, cycle, role);
         }
       }
     } else if (scheduled) {
@@ -937,7 +899,7 @@ async function completeReadyScheduledCycles(plans) {
       }
       const notifyChannel = await plan.guild.channels.fetch(rule.notificationChannelId).catch(() => null);
       if (notifyChannel && notifyChannel.isTextBased()) {
-        await sendRuleCycleSummary(notifyChannel, rule, cycle, rule.collectionTickers || []);
+        await sendRuleCycleSummary(notifyChannel, rule, cycle, plan.guild.roles.cache.get(rule.discordRoleId));
       } else {
         cycle.summarySent = true;
         cycle.completedAt = now;

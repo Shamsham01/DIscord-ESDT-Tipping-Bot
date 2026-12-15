@@ -340,7 +340,7 @@ async function handleNftRoleVerificationCommand(interaction, client) {
       lines.push(revokeDiag.join('\n---\n'));
       diagSections.push(lines.join('\n'));
     } else if (summary.revoked > 0) {
-      diagSections.push(`**Removals:** ${summary.revoked} — see the rule’s notification channel for per-member diagnostics.`);
+      diagSections.push(`**Removals:** ${summary.revoked} — see the rule’s notification channel for per-member results.`);
     }
 
     if (grantDiag.length > 0) {
