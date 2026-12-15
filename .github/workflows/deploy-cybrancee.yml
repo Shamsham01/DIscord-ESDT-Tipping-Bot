@@ -1,0 +1,34 @@
+name: Deploy bot to Cybrancee
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cybrancee-production
+  cancel-in-progress: false
+
+jobs:
+  restart:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Restart bot
+        env:
+          PANEL_KEY: ${{ secrets.PTERODACTYL_API_KEY }}
+          SERVER_ID: ${{ vars.SERVER_ID }}
+        run: |
+          if [[ -z "$PANEL_KEY" || -z "$SERVER_ID" ]]; then
+            echo "::error::Set PTERODACTYL_API_KEY and SERVER_ID in GitHub Actions settings."
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 30 --output /dev/null \
+            --request POST \
+            --header "Authorization: Bearer $PANEL_KEY" \
+            --header "Content-Type: application/json" \
+            --data '{"signal":"restart"}' \
+            "https://panel.cybrancee.com/api/client/servers/$SERVER_ID/power"
