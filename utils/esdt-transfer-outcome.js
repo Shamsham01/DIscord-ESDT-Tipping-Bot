@@ -139,6 +139,13 @@ function integerEqual(left, right) {
   }
 }
 
+// MultiversX NFT nonces are hexadecimal; the API may omit leading zeroes.
+function canonicalTokenIdentifier(value) {
+  const identifier = lower(value);
+  const match = /^([a-z0-9]+-[0-9a-f]{6})-([0-9a-f]+)$/.exec(identifier);
+  return match ? `${match[1]}-${BigInt('0x' + match[2]).toString(16)}` : identifier;
+}
+
 function assetListMatches(expectedAssets, actualAssets) {
   if (!Array.isArray(actualAssets) || actualAssets.length !== expectedAssets.length) return false;
   return expectedAssets.every((expectedAsset, index) => {
@@ -147,7 +154,7 @@ function assetListMatches(expectedAssets, actualAssets) {
     const actualToken = text(actual.tokenIdentifier);
     const expectedAmount = expectedAsset.amountRaw != null ? expectedAsset.amountRaw : expectedAsset.amount;
     const actualAmount = actual.amountRaw != null ? actual.amountRaw : actual.amount;
-    return expectedToken !== '' && lower(expectedToken) === lower(actualToken) && integerEqual(expectedAmount, actualAmount);
+    return expectedToken !== '' && canonicalTokenIdentifier(expectedToken) === canonicalTokenIdentifier(actualToken) && integerEqual(expectedAmount, actualAmount);
   });
 }
 
@@ -164,7 +171,7 @@ function exactTransferIdentity(expected, fields) {
   if (assetIdentity) {
     if (!assetListMatches(expected.assets, fields.assets)) mismatches.push('assets');
   } else {
-    if (!expected || !text(expected.tokenIdentifier) || !token || lower(expected.tokenIdentifier) !== lower(token)) mismatches.push('token');
+    if (!expected || !text(expected.tokenIdentifier) || !token || canonicalTokenIdentifier(expected.tokenIdentifier) !== canonicalTokenIdentifier(token)) mismatches.push('token');
     if (!expected || text(expected.amountRaw) === '' || text(amountRaw) === '' || !integerEqual(expected.amountRaw, amountRaw)) {
       mismatches.push('amountRaw');
     }
@@ -532,6 +539,7 @@ function mapClassifiedTransferResult(classified, parsedResponse, httpStatus) {
 }
 
 module.exports = {
+  canonicalTokenIdentifier,
   extractEsdtTransferApiFields,
   exactTransferIdentity,
   classifyEsdtTransferResponse,

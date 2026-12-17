@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const { canonicalizeEsdtAmount, addDecimalStrings, subtractDecimalStrings } = require('./esdt-amount');
 const { coerceTransferClassification, classifyEsdtTransferResponse } = require('./esdt-transfer-outcome');
+const { verifyNftChainReceipt } = require('./nft-withdrawal-receipt');
 
 const OPEN_STATUSES = new Set(['RESERVED', 'PENDING', 'NEEDS_RECONCILIATION']);
 
@@ -389,7 +390,7 @@ function classifyVerifiedNftAttempt(record, raw) {
     tokenIdentifier: record.tokenIdentifier,
     amountRaw: record.amountRaw
   };
-  if (payloadAssets && payloadAssets.length > 1) {
+  if (payloadAssets && payloadAssets.length && (record.tokenIdentifier.startsWith('bulk:') || payloadAssets.length > 1)) {
     expected.assets = payloadAssets.map((asset) => ({
       tokenIdentifier: asset.tokenIdentifier || asset.identifier,
       amountRaw: String(asset.quantity || asset.amountRaw || 1)
@@ -404,6 +405,16 @@ function classifyVerifiedNftAttempt(record, raw) {
     networkError: Boolean(raw && raw.networkError)
   });
   if (classified.outcome === 'confirmed') classified.nftContract = true;
+  if (classified.outcome !== 'confirmed' && !classified.ownedTxHash && !classified.untrustedTxHash && !classified.blockingTxHash) {
+    const candidate = raw && raw.txHash;
+    if (typeof candidate === 'string' && /^[0-9a-f]{64}$/i.test(candidate)) {
+      classified.untrustedTxHash = candidate;
+      if (classified.outcome === 'failed') {
+        classified.outcome = 'needs_reconciliation';
+        classified.authoritativeNonPayment = false;
+      }
+    }
+  }
   return classified;
 }
 
@@ -1048,7 +1059,7 @@ function normalizeInput(input) {
   };
 }
 
-async function executeEsdtDisbursement({ repo, send, input, workerId, env = process.env }) {
+async function executeEsdtDisbursement({ repo, send, input, workerId, env = process.env, verifyNft = verifyNftChainReceipt, recoveryOnly = false }) {
   const normalized = normalizeInput(input);
   if (!disbursementRolloutOpen(normalized.operationKind, env)) {
     return pausedDisbursementResult(normalized.operationKind);
@@ -1085,7 +1096,7 @@ async function executeEsdtDisbursement({ repo, send, input, workerId, env = proc
       reserved: true
     };
   }
-  if (record.replayable === false && record.dispatchedAt) {
+  if (record.replayable === false && record.dispatchedAt && record.operationKind !== 'nft_transfer') {
     return { kind: 'needs_reconciliation', record, sent: false, reserved: true };
   }
 
@@ -1106,7 +1117,7 @@ async function executeEsdtDisbursement({ repo, send, input, workerId, env = proc
         reserved: true
       };
     }
-    if (record.replayable === false && record.dispatchedAt) {
+    if (record.replayable === false && record.dispatchedAt && record.operationKind !== 'nft_transfer') {
       return { kind: 'needs_reconciliation', record, sent: false, reserved: true };
     }
 
@@ -1127,33 +1138,64 @@ async function executeEsdtDisbursement({ repo, send, input, workerId, env = proc
       }
     }
 
-    const dispatched = await repo.markDispatched(record.disbursementId, leasePatch);
-    record = dispatched.record;
-
+    const isNft = record.operationKind === 'nft_transfer';
+    const alreadyDispatched = Boolean(record.dispatchedAt);
     let classified;
-    try {
-      classified = coerceTransferClassification(await send(record));
-    } catch (error) {
-      if (error && error.beforeBroadcast === true && error.broadcastAttempted !== true) {
-        const failed = await repo.failAndRestore(record.disbursementId, {
-          ...leasePatch,
-          authoritativeNonPayment: true,
-          reason: error.message,
-          errorCode: error.code || 'PRECHECK_FAILED',
-          errorMessage: error.message
-        });
-        return { kind: 'failed', record: failed.record, sent: false, reserved: true };
-      }
-      const pending = await repo.markUnresolved(record.disbursementId, {
+    if (isNft && alreadyDispatched) {
+      // The background worker must never POST a second payment (or use the
+      // fungible ESDT endpoint) to establish an NFT's original result.
+      classified = {
+        outcome: 'needs_reconciliation',
+        authoritativeNonPayment: false,
+        ownedTxHash: record.primaryTxHash,
+        untrustedTxHash: record.untrustedTxHash,
+        blockingTxHash: record.blockingTxHash,
+        operationId: record.makexOperationId,
+        httpStatus: record.httpStatus,
+        feeExempt: record.feeExempt,
+        usageFee: record.usageFee,
+        usageFeeHash: record.usageFeeHash,
+        errorCode: record.errorCode || 'NFT_RECEIPT_PENDING',
+        errorMessage: record.errorMessage || 'Awaiting verification of the original NFT payment.'
+      };
+    } else if (isNft && recoveryOnly) {
+      // A durable record that never reached dispatch is safe to abandon.
+      // A new user command may initiate a new payment.
+      const failed = await repo.failAndRestore(record.disbursementId, {
         ...leasePatch,
-        status: 'PENDING',
-        errorCode: 'SEND_EXCEPTION',
-        errorMessage: error.message || String(error)
+        authoritativeNonPayment: true,
+        errorCode: 'NFT_NOT_DISPATCHED',
+        errorMessage: 'The original NFT request stopped before dispatch. No payment was sent.'
       });
-      return { kind: 'pending', record: pending.record, sent: true, reserved: true };
+      return { kind: 'failed', record: failed.record, sent: false, reserved: true };
+    } else {
+      const dispatched = await repo.markDispatched(record.disbursementId, leasePatch);
+      record = dispatched.record;
+
+      try {
+        classified = coerceTransferClassification(await send(record));
+      } catch (error) {
+        if (!alreadyDispatched && error && error.beforeBroadcast === true && error.broadcastAttempted !== true) {
+          const failed = await repo.failAndRestore(record.disbursementId, {
+            ...leasePatch,
+            authoritativeNonPayment: true,
+            reason: error.message,
+            errorCode: error.code || 'PRECHECK_FAILED',
+            errorMessage: error.message
+          });
+          return { kind: 'failed', record: failed.record, sent: false, reserved: true };
+        }
+        const pending = await repo.markUnresolved(record.disbursementId, {
+          ...leasePatch,
+          status: 'PENDING',
+          errorCode: 'SEND_EXCEPTION',
+          errorMessage: error.message || String(error)
+        });
+        return { kind: 'pending', record: pending.record, sent: true, reserved: true };
+      }
     }
 
-    if (classified && classified.outcome === 'confirmed' && record.replayable === false && classified.nftContract !== true) {
+    if (classified && classified.outcome === 'confirmed' && (isNft || record.replayable === false) && classified.nftContract !== true) {
       classified = {
         ...classified,
         outcome: 'needs_reconciliation',
@@ -1165,6 +1207,28 @@ async function executeEsdtDisbursement({ repo, send, input, workerId, env = proc
       };
     }
 
+    // A receipt lookup is strictly read-only. Verify the exact transfer,
+    // never the wallet's current balance, before promoting an unknown hash.
+    if (isNft && record.reservesBalance !== true && classified && classified.outcome !== 'confirmed' && typeof verifyNft === 'function') {
+      const hash = classified.ownedTxHash || classified.untrustedTxHash;
+      if (hash && hash !== classified.blockingTxHash) {
+        let verified;
+        try {
+          verified = await verifyNft(record, hash);
+        } catch (error) {
+          // An unavailable or rate-limited indexer is not proof of failure.
+        }
+        if (verified && verified.ownedTxHash === hash) {
+          if (verified.outcome === 'confirmed') {
+            classified = { ...classified, ...verified, nftContract: true, authoritativeNonPayment: false,
+              errorCode: null, errorMessage: null };
+          } else if (verified.outcome === 'failed' && verified.authoritativeNonPayment === true) {
+            classified = { ...classified, ...verified };
+          }
+        }
+      }
+    }
+
     if (classified && classified.outcome === 'confirmed' && record.operationKind === 'nft_transfer' && classified.nftContract === true) {
       try {
         const settled = await repo.settleNftWithdrawal(record.disbursementId, {
@@ -1174,7 +1238,7 @@ async function executeEsdtDisbursement({ repo, send, input, workerId, env = proc
           userId: record.userId,
           recipientWallet: record.recipientWallet
         });
-        return { kind: 'confirmed', record: settled.record, sent: true, reserved: true };
+        return { kind: 'confirmed', record: settled.record, sent: !alreadyDispatched, reserved: true };
       } catch (error) {
         if (error && (error.code === 'lease_lost' || matchesCode(error, 'lease_lost'))) throw error;
         const pending = await repo.markUnresolved(record.disbursementId, {
@@ -1186,7 +1250,7 @@ async function executeEsdtDisbursement({ repo, send, input, workerId, env = proc
           errorCode: 'NFT_SETTLEMENT_FAILED',
           errorMessage: error.message || 'NFT inventory settlement failed. The chain payment was not repeated.'
         });
-        return { kind: 'needs_reconciliation', record: pending.record, sent: true, reserved: true, settlementFailed: true };
+        return { kind: 'needs_reconciliation', record: pending.record, sent: !alreadyDispatched, reserved: true, settlementFailed: true };
       }
     }
 
@@ -1206,7 +1270,7 @@ async function executeEsdtDisbursement({ repo, send, input, workerId, env = proc
         operationId: classified.operationId,
         ownedTxHash: classified.ownedTxHash
       });
-      return { kind: 'failed', record: failed.record, sent: true, reserved: true };
+      return { kind: 'failed', record: failed.record, sent: !alreadyDispatched || !isNft, reserved: true };
     }
 
     const status = classified && classified.outcome === 'needs_reconciliation' ? 'NEEDS_RECONCILIATION' : 'PENDING';
@@ -1225,7 +1289,7 @@ async function executeEsdtDisbursement({ repo, send, input, workerId, env = proc
     return {
       kind: status === 'NEEDS_RECONCILIATION' ? 'needs_reconciliation' : 'pending',
       record: updated.record,
-      sent: true,
+      sent: !alreadyDispatched || !isNft,
       reserved: true
     };
   } catch (error) {
@@ -1239,7 +1303,7 @@ async function executeEsdtDisbursement({ repo, send, input, workerId, env = proc
   }
 }
 
-async function resumeEsdtDisbursement({ repo, send, disbursementId, workerId, recoveryEnabled = false, env = process.env }) {
+async function resumeEsdtDisbursement({ repo, send, disbursementId, workerId, recoveryEnabled = false, env = process.env, verifyNft = verifyNftChainReceipt }) {
   const existing = await repo.getById(disbursementId);
   if (!existing) return { kind: 'missing', record: null, posted: false };
   if (existing.status === 'CONFIRMED' || existing.status === 'FAILED') {
@@ -1255,7 +1319,7 @@ async function resumeEsdtDisbursement({ repo, send, disbursementId, workerId, re
   if (!disbursementRolloutOpen(existing.operationKind, env)) {
     return { kind: 'rollout_paused', record: existing, posted: false };
   }
-  if (existing.replayable === false) {
+  if (existing.replayable === false && existing.operationKind !== 'nft_transfer') {
     return { kind: 'not_replayable', record: existing, posted: false };
   }
   const outcome = await executeEsdtDisbursement({
@@ -1263,6 +1327,8 @@ async function resumeEsdtDisbursement({ repo, send, disbursementId, workerId, re
     send,
     workerId,
     env,
+    verifyNft,
+    recoveryOnly: true,
     input: {
       operationKind: existing.operationKind,
       disbursementId: existing.disbursementId,
@@ -1290,7 +1356,7 @@ async function resumeEsdtDisbursement({ repo, send, disbursementId, workerId, re
   return { ...outcome, posted: outcome.sent === true };
 }
 
-async function resumeUnresolvedEsdtDisbursements({ repo, send, workerId, limit = 20, recoveryEnabled = false, env = process.env }) {
+async function resumeUnresolvedEsdtDisbursements({ repo, send, workerId, limit = 20, recoveryEnabled = false, env = process.env, verifyNft = verifyNftChainReceipt }) {
   const rows = await repo.listUnresolved({ limit });
   if (recoveryEnabled !== true) {
     return {
@@ -1310,6 +1376,7 @@ async function resumeUnresolvedEsdtDisbursements({ repo, send, workerId, limit =
         disbursementId: row.disbursementId,
         workerId,
         recoveryEnabled: true,
+        verifyNft,
         env
       });
       if (outcome.posted) posted += 1;
