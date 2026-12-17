@@ -9,8 +9,8 @@ const {
 const { buildEsdtTransferRequest, executeMakeXEsdtTransfer } = require('./makex-esdt-client');
 const {
   MemoryEsdtDisbursementRepository,
-  executeEsdtDisbursement,
-  resumeUnresolvedEsdtDisbursements,
+  executeEsdtDisbursement: executeDisbursement,
+  resumeUnresolvedEsdtDisbursements: resumeDisbursements,
   buildEsdtTransferOptions,
   massRefundDisbursementId,
   interactionDisbursementId,
@@ -19,6 +19,10 @@ const {
   verifiedNftDisbursementInput,
   classifyVerifiedNftAttempt
 } = require('./esdt-disbursement-flow');
+
+const { verifyNftReceipt, verifyNftChainReceipt } = require('./nft-withdrawal-receipt');
+const executeEsdtDisbursement = (options) => executeDisbursement({ verifyNft: null, ...options });
+const resumeUnresolvedEsdtDisbursements = (options) => resumeDisbursements({ verifyNft: null, ...options });
 
 process.env.ESDT_DISBURSEMENTS_ENABLED = 'true';
 process.env.ESDT_NFT_DISBURSEMENTS_ENABLED = 'true';
@@ -1262,14 +1266,14 @@ test('a database failure after NFT confirmation can be settled later without a s
   assert.equal(failed.record.errorCode, 'NFT_SETTLEMENT_FAILED');
   assert.equal(failed.record.primaryTxHash, NFT_HASH);
   assert.equal(repo.nftAmount('g', 'u', 'EMP-897b49', 4188), 1);
-  const recovered = await executeEsdtDisbursement({ repo, input: verifiedInput(), send });
+  const recovered = await executeEsdtDisbursement({ repo, input: verifiedInput(), send, verifyNft: async (record, hash) => verifyNftReceipt(record, hash, chainReceipt(record, hash)) });
   assert.equal(recovered.kind, 'confirmed');
-  assert.equal(sends, 2);
+  assert.equal(sends, 1);
   assert.equal(repo.nftAmount('g', 'u', 'EMP-897b49', 4188), 0);
   assert.equal(repo.nftLedger.length, 1);
   const repeated = await executeEsdtDisbursement({ repo, input: verifiedInput(), send });
   assert.equal(repeated.sent, false);
-  assert.equal(sends, 2);
+  assert.equal(sends, 1);
   assert.equal(repo.nftLedger.length, 1);
 });
 
@@ -1290,14 +1294,13 @@ test('an already-dispatched NFT with missing inventory is never misclassified as
   // Simulate an external inventory change between broadcast and reconciliation.
   // That must not become a fabricated blockchain failure or permit a fresh payout identity.
   repo.nftBalances.clear();
-  const retry = await executeEsdtDisbursement({ repo, input: verifiedInput('1568347763505373251'), send });
+  const retry = await executeEsdtDisbursement({ repo, input: verifiedInput('1568347763505373251'), send, verifyNft: async (record, hash) => verifyNftReceipt(record, hash, chainReceipt(record, hash)) });
   assert.equal(retry.kind, 'needs_reconciliation');
   assert.equal(retry.record.status, 'NEEDS_RECONCILIATION');
   assert.equal(retry.record.errorCode, 'NFT_SETTLEMENT_FAILED');
   assert.equal(retry.record.primaryTxHash, NFT_HASH);
   assert.equal(repo.nftLedger.length, 0);
-  assert.equal(sentKeys.length, 2);
-  assert.equal(sentKeys[0], sentKeys[1]);
+  assert.equal(sentKeys.length, 1);
 });
 
 test('two concurrent withdrawals of the same NFT broadcast once', async () => {
@@ -1377,4 +1380,128 @@ test('a verified NFT balance rejection ends the attempt without debiting or lock
     send: async (record) => classifyVerifiedNftAttempt(record, nftContract(record)),
   });
   assert.equal(next.kind, 'confirmed');
+});
+
+function chainReceipt(record, hash, assetOverrides = null) {
+  const assets = assetOverrides || [{ identifier: record.tokenIdentifier, value: record.amountRaw }];
+  return {
+    txHash: hash, status: 'success', sender: SENDER, receiver: SENDER, nonce: 1885,
+    timestampMs: Date.parse(record.dispatchedAt) + 1000,
+    action: { arguments: { receiver: RECIPIENT, transfers: assets } },
+    operations: assets.map(asset => ({ ...asset, action: 'transfer', type: 'nft', sender: SENDER, receiver: RECIPIENT }))
+  };
+}
+
+test('recovery never dispatches the generic ESDT sender for an NFT with a successful untrusted hash', async () => {
+  const repo = nftRepo();
+  const first = await executeEsdtDisbursement({ repo, input: verifiedInput(), send: async () =>
+    ({ outcome: 'needs_reconciliation', untrustedTxHash: NFT_HASH, httpStatus: 200 }) });
+  assert.equal(first.kind, 'needs_reconciliation');
+  const summary = await resumeUnresolvedEsdtDisbursements({
+    repo, recoveryEnabled: true,
+    send: async () => { assert.fail('NFT recovery must never call the payment sender'); },
+    verifyNft: async (record, hash) => verifyNftReceipt(record, hash, chainReceipt(record, hash))
+  });
+  assert.equal(summary.posted, 0);
+  assert.equal(summary.results[0].kind, 'confirmed');
+  assert.equal(repo.nftLedger.length, 1);
+  assert.equal(repo.nftAmount('g', 'u', 'EMP-897b49', 4188), 0);
+});
+
+test('NFT recovery with missing or nonmatching chain evidence is unresolved, never a failed local precheck', async () => {
+  for (const hash of [null, NFT_HASH]) {
+    const repo = nftRepo();
+    const first = await executeEsdtDisbursement({ repo, input: verifiedInput(), send: async () =>
+      ({ outcome: 'needs_reconciliation', untrustedTxHash: hash }) });
+    const summary = await resumeUnresolvedEsdtDisbursements({
+      repo, recoveryEnabled: true, verifyNft: async () => null,
+      send: async () => { assert.fail('recovery must be read only'); }
+    });
+    assert.equal(summary.posted, 0);
+    assert.equal(summary.results[0].kind, 'needs_reconciliation');
+    assert.equal((await repo.getById(first.record.disbursementId)).status, 'NEEDS_RECONCILIATION');
+    assert.equal(repo.nftLedger.length, 0);
+  }
+});
+
+test('NFT confirmation accepts equivalent padded hex nonces and one-item bulk assets', () => {
+  const record = { ...verifiedInput(), tokenIdentifier: 'EMP-897b49-02cb', amountRaw: '1' };
+  const single = classifyVerifiedNftAttempt(record, nftContract(record, { token: 'EMP-897b49-2cb' }));
+  assert.equal(single.outcome, 'confirmed');
+  const bulk = { ...record, tokenIdentifier: 'bulk:EMP-897b49-02cb', effectPayload: {
+    assets: [{ tokenIdentifier: 'EMP-897b49-02cb', quantity: 1 }]
+  } };
+  const result = classifyVerifiedNftAttempt(bulk, nftContract(bulk, {
+    token: 'EMP-897b49-2cb', assets: [{ tokenIdentifier: 'EMP-897b49-2cb', amountRaw: '1' }]
+  }));
+  assert.equal(result.outcome, 'confirmed');
+  assert.equal(classifyVerifiedNftAttempt(bulk, nftContract(bulk, {
+    assets: [{ tokenIdentifier: 'EMP-897b49-2cc', amountRaw: '1' }]
+  })).outcome, 'needs_reconciliation');
+});
+
+test('read-only receipt validation requires exact sender, beneficiary, assets, quantity, and timestamp', async () => {
+  const record = { ...verifiedInput(), amountRaw: '1', dispatchedAt: '2026-12-11T05:48:40.874Z' };
+  const tx = chainReceipt(record, NFT_HASH);
+  assert.equal(verifyNftReceipt(record, NFT_HASH, tx).outcome, 'confirmed');
+  for (const wrong of [
+    { ...tx, sender: OTHER },
+    { ...tx, timestampMs: Date.parse(record.dispatchedAt) - 60000 },
+    { ...tx, action: { arguments: { ...tx.action.arguments, receiver: OTHER } } },
+    { ...tx, operations: [{ ...tx.operations[0], value: '2' }] },
+    { ...tx, operations: [{ ...tx.operations[0], receiver: OTHER }] },
+    { ...tx, operations: [] },
+    { ...tx, status: 'pending' }
+  ]) assert.equal(verifyNftReceipt(record, NFT_HASH, wrong), null);
+  assert.equal(verifyNftReceipt(record, NFT_HASH, { ...tx, status: 'fail', operations: [] }).outcome, 'failed');
+  let calls = 0;
+  const result = await verifyNftChainReceipt(record, NFT_HASH, async (url, options) => {
+    calls++;
+    assert.match(url, /^https:\/\/api.multiversx.com\/transactions\//);
+    assert.equal(options.method, undefined); // GET only
+    return { ok: true, json: async () => tx };
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.outcome, 'confirmed');
+});
+
+test('a previously dispatched NFT cannot be confirmed by a generic ESDT success', async () => {
+  const repo = nftRepo();
+  const first = await executeEsdtDisbursement({
+    repo, input: verifiedInput(),
+    send: async () => ({ outcome: 'confirmed', ownedTxHash: NFT_HASH })
+  });
+  assert.equal(first.kind, 'needs_reconciliation');
+  assert.equal(first.record.untrustedTxHash, NFT_HASH);
+  assert.equal(repo.nftLedger.length, 0);
+  assert.equal(repo.nftAmount('g', 'u', 'EMP-897b49', 4188), 1);
+});
+
+test('a confirmed failed NFT receipt releases the attempt without a new payment', async () => {
+  const repo = nftRepo();
+  const first = await executeEsdtDisbursement({ repo, input: verifiedInput(), send: async () =>
+    ({ outcome: 'needs_reconciliation', untrustedTxHash: NFT_HASH }) });
+  const summary = await resumeUnresolvedEsdtDisbursements({
+    repo, recoveryEnabled: true,
+    send: async () => { assert.fail('recovery must not send'); },
+    verifyNft: async (record, hash) => verifyNftReceipt(record, hash, { ...chainReceipt(record, hash), status: 'fail', operations: [] })
+  });
+  assert.equal(summary.posted, 0);
+  assert.equal(summary.results[0].kind, 'failed');
+  assert.equal((await repo.getById(first.record.disbursementId)).status, 'FAILED');
+  assert.equal(repo.nftAmount('g', 'u', 'EMP-897b49', 4188), 1);
+  assert.equal(repo.nftLedger.length, 0);
+});
+
+test('a later local validation failure cannot invalidate an earlier fungible dispatch', async () => {
+  const repo = repoWith('9');
+  const input = refundInput('100000000000000299', '1');
+  await executeEsdtDisbursement({ repo, input, send: async () => ({ outcome: 'needs_reconciliation', untrustedTxHash: OWN_HASH }) });
+  const result = await executeEsdtDisbursement({
+    repo, input,
+    send: async () => { throw Object.assign(new Error('Invalid token identifier'), { beforeBroadcast: true }); }
+  });
+  assert.equal(result.kind, 'pending');
+  assert.equal(result.record.untrustedTxHash, OWN_HASH);
+  assert.equal(repo.balanceOf('g', 'u', TOKEN), '8');
 });
