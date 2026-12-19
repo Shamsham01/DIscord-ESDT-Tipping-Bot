@@ -590,191 +590,20 @@ async function claimUserReward(guildId, poolId, userId, distributionId) {
   }
 }
 
+// Hourly cleanup, summaries and the minute scheduler must use the same
+// deadline and refund each unclaimed reward at most once. Never send the
+// full distribution history through a PostgREST URL.
 async function expireOldRewards() {
-  try {
-    const twentyFourHoursAgo = Date.now() - (24 * 60 * 60 * 1000);
-    const cutoffIso = new Date(twentyFourHoursAgo).toISOString();
-    
-    // Only columns needed to return expired amounts to pool supply
-    const { data: rewardsToExpire, error: fetchError } = await supabase
-      .from('staking_pool_user_rewards')
-      .select('guild_id,pool_id,reward_amount_wei')
-      .eq('claimed', false)
-      .eq('expired', false)
-      .lt('created_at', cutoffIso);
-    
-    if (fetchError) throw fetchError;
-    
-    if (!rewardsToExpire || rewardsToExpire.length === 0) {
-      return { expiredCount: 0, poolsUpdated: [] };
-    }
-    
-    // Group rewards by pool_id and guild_id to calculate totals
-    const poolRewards = {};
-    for (const reward of rewardsToExpire) {
-      const key = `${reward.guild_id}:${reward.pool_id}`;
-      if (!poolRewards[key]) {
-        poolRewards[key] = {
-          guildId: reward.guild_id,
-          poolId: reward.pool_id,
-          totalWei: new BigNumber('0')
-        };
-      }
-      poolRewards[key].totalWei = poolRewards[key].totalWei.plus(new BigNumber(reward.reward_amount_wei));
-    }
-    
-    // Mark rewards as expired
-    const { error: updateError } = await supabase
-      .from('staking_pool_user_rewards')
-      .update({
-        expired: true
-      })
-      .eq('claimed', false)
-      .eq('expired', false)
-      .lt('created_at', cutoffIso);
-    
-    if (updateError) throw updateError;
-    
-    // Return expired rewards to pool supply
-    const poolsUpdated = [];
-    for (const [key, poolData] of Object.entries(poolRewards)) {
-      try {
-        const pool = await getStakingPool(poolData.guildId, poolData.poolId);
-        if (pool) {
-          const currentSupplyBN = new BigNumber(pool.currentSupplyWei);
-          const newSupplyBN = currentSupplyBN.plus(poolData.totalWei);
-          
-          await updateStakingPool(poolData.guildId, poolData.poolId, {
-            currentSupplyWei: newSupplyBN.toString()
-          });
-          
-          poolsUpdated.push({
-            poolId: poolData.poolId,
-            guildId: poolData.guildId,
-            returnedWei: poolData.totalWei.toString()
-          });
-          
-          console.log(`[STAKING] Returned ${poolData.totalWei.dividedBy(new BigNumber(10).pow(pool.rewardTokenDecimals || 18)).toString()} ${pool.rewardTokenTicker} to pool ${poolData.poolId} from expired rewards`);
-        }
-      } catch (poolError) {
-        console.error(`[DB] Error returning expired rewards to pool ${poolData.poolId}:`, poolError);
-      }
-    }
-    
-    return { expiredCount: rewardsToExpire.length, poolsUpdated };
-  } catch (error) {
-    console.error('[DB] Error expiring old rewards:', error);
-    throw error;
-  }
+  return expireRewardsForOldDistributions();
 }
 
-// Expire rewards for distributions that are 24+ hours old, based on distribution time
-// This is more accurate than using reward creation time
-// Can optionally expire rewards for specific distribution IDs (for summary generation)
 async function expireRewardsForOldDistributions(specificDistributionIds = null) {
-  try {
-    const twentyFourHoursAgo = Date.now() - (24 * 60 * 60 * 1000);
-    const twentyThreeHoursAgo = Date.now() - (23 * 60 * 60 * 1000); // For summary generation timing
-    
-    let oldDistributions;
-    
-    if (specificDistributionIds && specificDistributionIds.length > 0) {
-      // If specific distribution IDs are provided (e.g., from summary generation),
-      // expire rewards for those distributions if they're at least 23 hours old
-      const { data, error: distError } = await supabase
-        .from('staking_pool_reward_distributions')
-        .select('distribution_id, guild_id, pool_id, distributed_at')
-        .in('distribution_id', specificDistributionIds)
-        .lt('distributed_at', twentyThreeHoursAgo);
-      
-      if (distError) throw distError;
-      oldDistributions = data || [];
-    } else {
-      // Default behavior: Get distributions that are 24+ hours old
-      const { data, error: distError } = await supabase
-        .from('staking_pool_reward_distributions')
-        .select('distribution_id, guild_id, pool_id, distributed_at')
-        .lt('distributed_at', twentyFourHoursAgo);
-      
-      if (distError) throw distError;
-      oldDistributions = data || [];
-    }
-    
-    if (!oldDistributions || oldDistributions.length === 0) {
-      return { expiredCount: 0, poolsUpdated: [] };
-    }
-    
-    // Get all unclaimed, unexpired rewards for these distributions
-    const distributionIds = oldDistributions.map(d => d.distribution_id);
-    const { data: rewardsToExpire, error: rewardsError } = await supabase
-      .from('staking_pool_user_rewards')
-      .select('*')
-      .in('distribution_id', distributionIds)
-      .eq('claimed', false)
-      .eq('expired', false);
-    
-    if (rewardsError) throw rewardsError;
-    
-    if (!rewardsToExpire || rewardsToExpire.length === 0) {
-      return { expiredCount: 0, poolsUpdated: [] };
-    }
-    
-    // Group rewards by pool_id and guild_id to calculate totals
-    const poolRewards = {};
-    for (const reward of rewardsToExpire) {
-      const key = `${reward.guild_id}:${reward.pool_id}`;
-      if (!poolRewards[key]) {
-        poolRewards[key] = {
-          guildId: reward.guild_id,
-          poolId: reward.pool_id,
-          totalWei: new BigNumber('0')
-        };
-      }
-      poolRewards[key].totalWei = poolRewards[key].totalWei.plus(new BigNumber(reward.reward_amount_wei));
-    }
-    
-    // Mark rewards as expired
-    const rewardIds = rewardsToExpire.map(r => r.id);
-    const { error: updateError } = await supabase
-      .from('staking_pool_user_rewards')
-      .update({
-        expired: true
-      })
-      .in('id', rewardIds);
-    
-    if (updateError) throw updateError;
-    
-    // Return expired rewards to pool supply
-    const poolsUpdated = [];
-    for (const [key, poolData] of Object.entries(poolRewards)) {
-      try {
-        const pool = await getStakingPool(poolData.guildId, poolData.poolId);
-        if (pool) {
-          const currentSupplyBN = new BigNumber(pool.currentSupplyWei);
-          const newSupplyBN = currentSupplyBN.plus(poolData.totalWei);
-          
-          await updateStakingPool(poolData.guildId, poolData.poolId, {
-            currentSupplyWei: newSupplyBN.toString()
-          });
-          
-          poolsUpdated.push({
-            poolId: poolData.poolId,
-            guildId: poolData.guildId,
-            returnedWei: poolData.totalWei.toString()
-          });
-          
-          console.log(`[STAKING] Returned ${poolData.totalWei.dividedBy(new BigNumber(10).pow(pool.rewardTokenDecimals || 18)).toString()} ${pool.rewardTokenTicker} to pool ${poolData.poolId} from expired rewards (distribution-based expiration)`);
-        }
-      } catch (poolError) {
-        console.error(`[DB] Error returning expired rewards to pool ${poolData.poolId}:`, poolError);
-      }
-    }
-    
-    return { expiredCount: rewardsToExpire.length, poolsUpdated };
-  } catch (error) {
-    console.error('[DB] Error expiring rewards for old distributions:', error);
-    throw error;
-  }
+  const { getSupabaseServiceClient } = require('../supabase-service-client');
+  const { data, error } = await getSupabaseServiceClient().rpc('expire_staking_rewards', {
+    p_distribution_ids: specificDistributionIds
+  });
+  if (error) throw error;
+  return data;
 }
 
 async function getDistributionStats(guildId, poolId, distributionId) {
@@ -845,18 +674,16 @@ async function getDistributionStats(guildId, poolId, distributionId) {
 
 async function getDistributionsForSummary() {
   try {
-    // Get distributions that were created 24 hours ago (ready for summary)
-    // Check for distributions between 23-25 hours ago to catch them reliably
-    const twentyFourHoursAgo = Date.now() - (24 * 60 * 60 * 1000);
-    const twentyFiveHoursAgo = Date.now() - (25 * 60 * 60 * 1000);
-    const twentyThreeHoursAgo = Date.now() - (23 * 60 * 60 * 1000);
-    
+    // Allow two hourly polls after the full claim window.
+    const twentyFourHoursAgo = Date.now() - 24 * 60 * 60 * 1000;
+    const twentySixHoursAgo = twentyFourHoursAgo - 2 * 60 * 60 * 1000;
+
     // Try to query with summary_posted filter, but handle case where column doesn't exist yet
     let query = supabase
       .from('staking_pool_reward_distributions')
       .select('*')
-      .gte('distributed_at', twentyFiveHoursAgo)
-      .lte('distributed_at', twentyThreeHoursAgo);
+      .gte('distributed_at', twentySixHoursAgo)
+      .lte('distributed_at', twentyFourHoursAgo);
     
     const { data, error } = await query;
     
@@ -866,8 +693,8 @@ async function getDistributionsForSummary() {
         const { data: allData, error: retryError } = await supabase
           .from('staking_pool_reward_distributions')
           .select('*')
-          .gte('distributed_at', twentyFiveHoursAgo)
-          .lte('distributed_at', twentyThreeHoursAgo);
+          .gte('distributed_at', twentySixHoursAgo)
+          .lte('distributed_at', twentyFourHoursAgo);
         
         if (retryError) throw retryError;
         // Filter manually - only include if summary_posted is false or doesn't exist
